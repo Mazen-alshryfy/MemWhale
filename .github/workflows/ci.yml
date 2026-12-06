@@ -82,6 +82,8 @@ jobs:
         run: bash scripts/check-release-version.sh
       - name: Test release version gate
         run: python3 tests/release/test_versions.py
+      - name: Test release preparation script
+        run: python3 scripts/test-prepare-release.py
       - name: Check landing page contracts
         run: npm run test:site
       - name: Install browser for landing-page smoke test
