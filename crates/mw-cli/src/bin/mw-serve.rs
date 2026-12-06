@@ -1451,8 +1451,10 @@ fn dashboard(raw_path: &str) -> String {
 const INTEGRATIONS: &[(&str, &str, &str)] = &[
     ("Claude Code", "claude-code", "MCP · capture"),
     ("Claude Desktop", "claude-desktop", "MCP"),
+    ("ChatGPT (chat)", "chatgpt", "import"),
+    ("Claude (chat)", "claude-chat", "import"),
     ("Cline", "cline", "MCP"),
-    ("CodeWhale", "codewhale", "MCP"),
+    ("CodeWhale", "codewhale", "MCP · capture"),
     ("Codex CLI", "codex", "MCP · capture"),
     ("Continue", "continue", "MCP"),
     ("CrowClaw", "crowclaw", "MCP"),
@@ -1461,15 +1463,22 @@ const INTEGRATIONS: &[(&str, &str, &str)] = &[
     ("Goose", "goose", "MCP"),
     ("Hermes Agent", "hermes", "MCP"),
     ("Jan Desktop", "jan", "MCP"),
+    ("Kimi Code CLI", "kimi-code", "MCP"),
     ("Kiro", "kiro", "MCP · hooks unverified"),
+    ("Mistral Vibe", "vibe", "MCP"),
     ("OpenClaw", "openclaw", "MCP"),
     ("OpenCode", "opencode", "MCP"),
+    ("OpenHands SDK", "openhands", "MCP"),
     ("Pi coding agent", "pi", "MCP · capture"),
+    ("pstack (skill stack)", "pstack", "MCP"),
+    ("Qwen Code", "qwen-code", "MCP"),
     ("Rho", "rho", "MCP · capture"),
     ("VS Code / Copilot", "vscode", "MCP"),
+    ("Waku Agent", "waku", "MCP"),
     ("Windsurf", "windsurf", "MCP"),
     ("Zed", "zed", "MCP"),
     ("Pullfrog", "pullfrog", "PR workflow"),
+    ("Second-Opinion", "second-opinion", "CI review"),
     ("CLIProxyAPI", "cliproxyapi", "model proxy"),
     ("OpenRouter", "openrouter", "model gateway"),
     ("Neovim plugin", "neovim", "CLI"),
@@ -3747,7 +3756,7 @@ mod tests {
     #[test]
     fn integrations_section_has_a_guide_link_for_every_client() {
         let html = integrations_section();
-        assert_eq!(INTEGRATIONS.len(), 25);
+        assert_eq!(INTEGRATIONS.len(), 34);
         for (name, slug, badge) in INTEGRATIONS {
             assert!(html.contains(&format!(
                 "href=\"https://github.com/wuisabel-gif/MemWhale/tree/main/integrations/{slug}\""
@@ -3762,5 +3771,32 @@ mod tests {
             html.matches("aria-hidden=\"true\"").count(),
             INTEGRATIONS.len()
         );
+    }
+
+    #[test]
+    fn integrations_cover_every_capability_matrix_row() {
+        let matrix_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/README.md");
+        let matrix = fs::read_to_string(&matrix_path).expect("read integrations/README.md");
+        let slugs: Vec<&str> = INTEGRATIONS.iter().map(|(_, slug, _)| *slug).collect();
+        let mut matrix_rows = 0usize;
+        for line in matrix.lines() {
+            if !line.starts_with("| ")
+                || line.starts_with("| Client |")
+                || line.starts_with("| ---")
+            {
+                continue;
+            }
+            if let Some(after_paren) = line.rsplit("](").next() {
+                if let Some(slug) = after_paren.strip_suffix("/README.md) |") {
+                    matrix_rows += 1;
+                    assert!(
+                        slugs.contains(&slug),
+                        "capability matrix guide `{slug}` is missing from INTEGRATIONS"
+                    );
+                }
+            }
+        }
+        assert_eq!(matrix_rows, INTEGRATIONS.len());
     }
 }
