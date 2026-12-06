@@ -65,6 +65,12 @@ complete_words _mw_complete mw search agent: cu
 has cursor
 complete_words _mw_complete mw search agent : cu
 has cursor
+complete_words _mw_complete mw search ''
+for flag in --mode --ranking --use-feedback --on --explain --project --machine --since; do has "$flag"; done
+complete_words _mw_complete mw search --mode ''
+for mode in evidence lessons recipes failures; do has "$mode"; done
+complete_words _mw_complete mw search --ranking ''
+for ranking in default bayesian; do has "$ranking"; done
 COMP_WORDBREAKS=' '
 complete_words _mw_complete mw search agent:cu
 has agent:cursor

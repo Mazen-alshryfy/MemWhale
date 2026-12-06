@@ -213,6 +213,10 @@ _mw() {
       ;;
     search)
       _arguments \
+        '--mode[memory search view]:mode:(evidence lessons recipes failures)' \
+        '--ranking[ranking engine]:ranking:(default bayesian)' \
+        '--use-feedback[reweight by local retrieval feedback]' \
+        '--on[run the search on another machine over SSH]:ssh-host:_hosts' \
         '--explain[show ranking reasons]' \
         '--project[scope by project]:project:' \
         '--machine[scope by machine]:machine:' \
