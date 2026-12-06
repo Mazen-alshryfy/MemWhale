@@ -11,7 +11,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Create the knowledge tables if this store has never used the feature.
@@ -916,51 +916,175 @@ pub fn import_messages(
     Ok(())
 }
 
+const MAX_CHAT_EXPORT_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZIP_CENTRAL_DIR_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ZIP_EOCD_TAIL_BYTES: u64 = 65_557;
+
+struct ZipEntry {
+    name: String,
+    flags: u16,
+    method: u16,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+}
+
+fn is_conversations_json(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    base.starts_with("conversations") && base.ends_with(".json")
+}
+
+fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_zip_central_directory(file: &mut std::fs::File) -> Option<Vec<ZipEntry>> {
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 22 {
+        return None;
+    }
+    let tail_len = file_len.min(MAX_ZIP_EOCD_TAIL_BYTES) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail).ok()?;
+
+    let eocd_pos = (0..=tail_len - 22).rev().find(|&pos| {
+        tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06]
+            && le_u16(&tail, pos + 20)
+                .is_some_and(|comment_len| pos + 22 + comment_len as usize == tail_len)
+    })?;
+
+    let total_entries = le_u16(&tail, eocd_pos + 10)?;
+    let cd_size = u64::from(le_u32(&tail, eocd_pos + 12)?);
+    let cd_offset = u64::from(le_u32(&tail, eocd_pos + 16)?);
+    if total_entries == u16::MAX
+        || cd_size > MAX_ZIP_CENTRAL_DIR_BYTES as u64
+        || cd_offset.checked_add(cd_size)? > file_len
+    {
+        return None;
+    }
+
+    file.seek(SeekFrom::Start(cd_offset)).ok()?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd).ok()?;
+
+    let mut entries = Vec::with_capacity(usize::from(total_entries));
+    let mut cursor = 0usize;
+    for _ in 0..total_entries {
+        if cd.get(cursor..cursor + 4)? != [0x50, 0x4b, 0x01, 0x02] || cursor + 46 > cd.len() {
+            return None;
+        }
+        let flags = le_u16(&cd, cursor + 8)?;
+        let method = le_u16(&cd, cursor + 10)?;
+        let compressed_size = u64::from(le_u32(&cd, cursor + 20)?);
+        let uncompressed_size = u64::from(le_u32(&cd, cursor + 24)?);
+        let name_len = usize::from(le_u16(&cd, cursor + 28)?);
+        let extra_len = usize::from(le_u16(&cd, cursor + 30)?);
+        let comment_len = usize::from(le_u16(&cd, cursor + 32)?);
+        let local_header_offset = u64::from(le_u32(&cd, cursor + 42)?);
+        let name_end = cursor + 46 + name_len;
+        let next = name_end + extra_len + comment_len;
+        let name = String::from_utf8_lossy(cd.get(cursor + 46..name_end)?).into_owned();
+        if next > cd.len() {
+            return None;
+        }
+        entries.push(ZipEntry {
+            name,
+            flags,
+            method,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        });
+        cursor = next;
+    }
+    Some(entries)
+}
+
+fn read_zip_documents_with_limit(path: &Path, max_entry_bytes: usize) -> Option<Vec<String>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let entries = read_zip_central_directory(&mut file)?;
+    let mut docs = Vec::new();
+    for entry in entries {
+        if !is_conversations_json(&entry.name) {
+            continue;
+        }
+        if entry.flags & 1 != 0 || entry.uncompressed_size > max_entry_bytes as u64 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(entry.local_header_offset)).ok()?;
+        let mut local_header = [0u8; 30];
+        file.read_exact(&mut local_header).ok()?;
+        if local_header[..4] != [0x50, 0x4b, 0x03, 0x04] {
+            return None;
+        }
+        let name_len = u64::from(le_u16(&local_header, 26)?);
+        let extra_len = u64::from(le_u16(&local_header, 28)?);
+        let data_offset = entry
+            .local_header_offset
+            .checked_add(30)?
+            .checked_add(name_len)?
+            .checked_add(extra_len)?;
+        if data_offset.checked_add(entry.compressed_size)? > file_len {
+            return None;
+        }
+        file.seek(SeekFrom::Start(data_offset)).ok()?;
+
+        let mut buf = Vec::new();
+        let bounded_cap = max_entry_bytes as u64 + 1;
+        let read_res = match entry.method {
+            0 => (&file)
+                .take(entry.compressed_size.min(bounded_cap))
+                .read_to_end(&mut buf),
+            8 => {
+                let raw = (&file).take(entry.compressed_size);
+                flate2::read::DeflateDecoder::new(raw)
+                    .take(bounded_cap)
+                    .read_to_end(&mut buf)
+            }
+            _ => return None,
+        };
+        if read_res.is_err() || buf.len() > max_entry_bytes {
+            return None;
+        }
+        docs.push(String::from_utf8_lossy(&buf).into_owned());
+    }
+    Some(docs)
+}
+
+fn zip_lists_conversations(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    read_zip_central_directory(&mut file).is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| is_conversations_json(&entry.name))
+    })
+}
+
 /// The `conversations*.json` documents inside a chat export: a `.zip` as
 /// downloaded, the unpacked folder, or the JSON file itself.
-// ponytail: reads a zip through the system `unzip`, present on macOS and
-// Linux; add the `zip` crate if a platform without it matters.
 fn export_documents(path: &Path) -> Vec<String> {
-    let named = |name: &str| {
-        let name = name.rsplit('/').next().unwrap_or(name);
-        name.starts_with("conversations") && name.ends_with(".json")
-    };
     if path.is_dir() {
         return std::fs::read_dir(path)
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
-            .filter(|entry| named(&entry.file_name().to_string_lossy()))
+            .filter(|entry| is_conversations_json(&entry.file_name().to_string_lossy()))
             .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
             .collect();
     }
     if path.extension().is_some_and(|ext| ext == "zip") {
-        let run = |args: &[&str]| {
-            std::process::Command::new("unzip")
-                .args(args)
-                .arg(path)
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        };
-        let Some(listing) = run(&["-Z1"]) else {
-            return Vec::new();
-        };
-        return listing
-            .lines()
-            .filter(|name| named(name))
-            .filter_map(|name| {
-                std::process::Command::new("unzip")
-                    .arg("-p")
-                    .arg(path)
-                    .arg(name)
-                    .output()
-                    .ok()
-                    .filter(|out| out.status.success())
-                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            })
-            .collect();
+        return read_zip_documents_with_limit(path, MAX_CHAT_EXPORT_ENTRY_BYTES)
+            .unwrap_or_default();
     }
     std::fs::read_to_string(path).into_iter().collect()
 }
@@ -1231,19 +1355,7 @@ pub fn discover(home: &Path) -> Vec<PathBuf> {
         let is_export = if path.is_dir() {
             path.join("conversations.json").is_file()
         } else {
-            path.extension().is_some_and(|ext| ext == "zip")
-                && std::process::Command::new("unzip")
-                    .arg("-Z1")
-                    .arg(&path)
-                    .output()
-                    .is_ok_and(|out| {
-                        String::from_utf8_lossy(&out.stdout).lines().any(|name| {
-                            name.rsplit('/')
-                                .next()
-                                .is_some_and(|name| name.starts_with("conversations"))
-                                && name.ends_with(".json")
-                        })
-                    })
+            path.extension().is_some_and(|ext| ext == "zip") && zip_lists_conversations(&path)
         };
         if is_export {
             found.push(path);
@@ -1908,5 +2020,143 @@ mod tests {
             .unwrap();
         assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
         assert_eq!(counts(&conn).unwrap(), [("approved".to_string(), 1)]);
+    }
+
+    fn build_test_zip(entries: &[(&str, u16, &[u8])]) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut archive = Vec::new();
+        let mut central_dir = Vec::new();
+        for &(name, method, raw) in entries {
+            let compressed = match method {
+                0 => raw.to_vec(),
+                8 => {
+                    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+                    encoder.write_all(raw).unwrap();
+                    encoder.finish().unwrap()
+                }
+                other => panic!("unsupported test zip method {other}"),
+            };
+            let local_offset = archive.len() as u32;
+            let name_bytes = name.as_bytes();
+            let comp_len = compressed.len() as u32;
+            let uncomp_len = raw.len() as u32;
+
+            archive.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            archive.extend_from_slice(&20u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&method.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&comp_len.to_le_bytes());
+            archive.extend_from_slice(&uncomp_len.to_le_bytes());
+            archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(name_bytes);
+            archive.extend_from_slice(&compressed);
+
+            central_dir.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            central_dir.extend_from_slice(&20u16.to_le_bytes());
+            central_dir.extend_from_slice(&20u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&method.to_le_bytes());
+            central_dir.extend_from_slice(&0u32.to_le_bytes());
+            central_dir.extend_from_slice(&0u32.to_le_bytes());
+            central_dir.extend_from_slice(&comp_len.to_le_bytes());
+            central_dir.extend_from_slice(&uncomp_len.to_le_bytes());
+            central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u32.to_le_bytes());
+            central_dir.extend_from_slice(&local_offset.to_le_bytes());
+            central_dir.extend_from_slice(name_bytes);
+        }
+        let cd_offset = archive.len() as u32;
+        let cd_size = central_dir.len() as u32;
+        archive.extend_from_slice(&central_dir);
+        archive.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        archive.extend_from_slice(&cd_size.to_le_bytes());
+        archive.extend_from_slice(&cd_offset.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive
+    }
+
+    #[test]
+    fn chat_export_zips_are_discovered_and_imported_in_process() {
+        let home = std::env::temp_dir().join(format!("mw-zip-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let downloads = home.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        let stored_zip = downloads.join("stored-export.zip");
+        std::fs::write(
+            &stored_zip,
+            build_test_zip(&[(
+                "export/conversations.json",
+                0,
+                br#"[{"conversation_id":"c1","mapping":{"a":{"message":{"author":{"role":"user"},"content":{"parts":["I prefer stored zip imports without unzip."]}}}}}]"#,
+            )]),
+        )
+        .unwrap();
+
+        let deflated_zip = downloads.join("deflated-export.zip");
+        std::fs::write(
+            &deflated_zip,
+            build_test_zip(&[
+                (
+                    "nested/conversations-001.json",
+                    8,
+                    br#"[{"conversation_id":"c2","mapping":{"a":{"message":{"author":{"role":"user"},"content":{"parts":["I prefer deflated zip imports without unzip."]}}}}}]"#,
+                ),
+                ("user.json", 8, b"{}"),
+            ]),
+        )
+        .unwrap();
+
+        let ignored_zip = downloads.join("unrelated.zip");
+        std::fs::write(&ignored_zip, build_test_zip(&[("notes.txt", 0, b"hi")])).unwrap();
+
+        let corrupt_zip = downloads.join("corrupt.zip");
+        std::fs::write(&corrupt_zip, b"not a zip archive").unwrap();
+
+        let found = discover(&home);
+        assert_eq!(found, vec![deflated_zip.clone(), stored_zip.clone()]);
+
+        let conn = store();
+        let mut report = ImportReport::default();
+        import_path(&conn, &stored_zip, &mut report).unwrap();
+        import_path(&conn, &deflated_zip, &mut report).unwrap();
+        assert_eq!(report.unreadable, 0);
+        assert_eq!(report.proposed, [("chatgpt".to_string(), 2)]);
+
+        let mut bad_report = ImportReport::default();
+        import_path(&conn, &corrupt_zip, &mut bad_report).unwrap();
+        assert_eq!(bad_report.unreadable, 1);
+
+        // An oversized entry is stopped at the byte cap rather than buffered whole.
+        let payload = vec![b' '; 2048];
+        let oversized_zip = downloads.join("oversized.zip");
+        std::fs::write(
+            &oversized_zip,
+            build_test_zip(&[("conversations.json", 8, &payload)]),
+        )
+        .unwrap();
+        assert!(read_zip_documents_with_limit(&oversized_zip, 1024).is_none());
+        assert_eq!(
+            read_zip_documents_with_limit(&oversized_zip, 2048)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
